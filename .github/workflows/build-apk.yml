@@ -1,0 +1,248 @@
+name: Build Nabz-e Bourse Pro APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ensure Pillow is installed for icon generation
+        run: python3 -c "import PIL" 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-pil)
+
+      - name: Prepare Capacitor project directly from root index.html (No ZIP needed)
+        run: |
+          python3 - << 'PYEOF'
+          import os, json, shutil
+
+          if not os.path.exists("index.html"):
+              raise FileNotFoundError("index.html not found in repository root!")
+
+          os.makedirs("www", exist_ok=True)
+          shutil.copy2("index.html", os.path.join("www", "index.html"))
+
+          with open("package.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "name": "nabze-bourse-pro",
+                  "version": "8.0.0",
+                  "private": True,
+                  "dependencies": {
+                      "@capacitor/core": "^6.1.2",
+                      "@capacitor/android": "^6.1.2",
+                      "@capacitor/app": "^6.0.1"
+                  },
+                  "devDependencies": {
+                      "@capacitor/cli": "^6.1.2"
+                  }
+              }, f, indent=2)
+
+          with open("capacitor.config.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "appId": "ir.nabzebourse.pro",
+                  "appName": "نبض بورس پرو",
+                  "webDir": "www",
+                  "bundledWebRuntime": False,
+                  "plugins": {
+                      "CapacitorHttp": { "enabled": True }
+                  },
+                  "android": {
+                      "allowMixedContent": True
+                  }
+              }, f, ensure_ascii=False, indent=2)
+          print("Prepared www/index.html, package.json, and capacitor.config.json cleanly.")
+          PYEOF
+
+      - name: Install Capacitor dependencies
+        run: npm install
+
+      - name: Generate Android project, extract custom icon & apply Android 5.1-17 patches
+        run: |
+          npx cap add android
+          python3 - << 'PYEOF'
+          import os, re, io, base64, textwrap
+          from PIL import Image, ImageDraw
+
+          ANDROID_DIR = "android"
+          RES_DIR = os.path.join(ANDROID_DIR, "app", "src", "main", "res")
+          MANIFEST_PATH = os.path.join(ANDROID_DIR, "app", "src", "main", "AndroidManifest.xml")
+          STRINGS_PATH = os.path.join(RES_DIR, "values", "strings.xml")
+          MAIN_ACTIVITY_PATH = os.path.join(ANDROID_DIR, "app", "src", "main", "java", "ir", "nabzebourse", "pro", "MainActivity.java")
+          VARIABLES_GRADLE = os.path.join(ANDROID_DIR, "variables.gradle")
+
+          xml_dir = os.path.join(RES_DIR, "xml")
+          os.makedirs(xml_dir, exist_ok=True)
+          with open(os.path.join(xml_dir, "network_security_config.xml"), "w", encoding="utf-8") as f:
+              f.write(
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<network-security-config>\n'
+                  '    <base-config cleartextTrafficPermitted="true">\n'
+                  '        <trust-anchors>\n'
+                  '            <certificates src="system" />\n'
+                  '        </trust-anchors>\n'
+                  '    </base-config>\n'
+                  '</network-security-config>\n'
+              )
+
+          with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+              xml = f.read()
+          if 'android:usesCleartextTraffic="true"' not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          if 'android:networkSecurityConfig=' not in xml:
+              xml = xml.replace("<application", '<application android:networkSecurityConfig="@xml/network_security_config"', 1)
+          for p in [
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+          ]:
+              if p not in xml:
+                  xml = xml.replace("<application", f"    {p}\n    <application", 1)
+          with open(MANIFEST_PATH, "w", encoding="utf-8") as f:
+              f.write(xml)
+
+          if os.path.exists(STRINGS_PATH):
+              with open(STRINGS_PATH, "r", encoding="utf-8") as f:
+                  sxml = f.read()
+              sxml = re.sub(r'(<string name="app_name">)(.*?)(</string>)', r'\1نبض بورس پرو\3', sxml)
+              sxml = re.sub(r'(<string name="title_activity_main">)(.*?)(</string>)', r'\1نبض بورس پرو\3', sxml)
+              with open(STRINGS_PATH, "w", encoding="utf-8") as f:
+                  f.write(sxml)
+
+          if os.path.exists(MAIN_ACTIVITY_PATH):
+              java_src = textwrap.dedent('''
+                  package ir.nabzebourse.pro;
+
+                  import android.os.Build;
+                  import android.os.Bundle;
+                  import android.view.View;
+                  import androidx.core.graphics.Insets;
+                  import androidx.core.view.ViewCompat;
+                  import androidx.core.view.WindowInsetsCompat;
+                  import com.getcapacitor.BridgeActivity;
+
+                  public class MainActivity extends BridgeActivity {
+                      @Override
+                      public void onCreate(Bundle savedInstanceState) {
+                          super.onCreate(savedInstanceState);
+                          if (Build.VERSION.SDK_INT >= 35) {
+                              View rootView = findViewById(android.R.id.content);
+                              if (rootView != null) {
+                                  ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
+                                      Insets bars = windowInsets.getInsets(
+                                          WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                                      );
+                                      Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                                      v.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                                      return windowInsets;
+                                  });
+                              }
+                          }
+                      }
+                  }
+              ''').lstrip()
+              with open(MAIN_ACTIVITY_PATH, "w", encoding="utf-8") as f:
+                  f.write(java_src)
+
+          if os.path.exists(VARIABLES_GRADLE):
+              with open(VARIABLES_GRADLE, "r", encoding="utf-8") as f:
+                  vg = f.read()
+              vg = re.sub(r'minSdkVersion\s*=\s*\d+', 'minSdkVersion = 22', vg)
+              with open(VARIABLES_GRADLE, "w", encoding="utf-8") as f:
+                  f.write(vg)
+
+          with open("index.html", "r", encoding="utf-8") as f:
+              html_txt = f.read()
+          m = re.search(r'id="app-icon-link"[^>]+href="data:image/png;base64,([^"]+)"', html_txt)
+          if m:
+              master = Image.open(io.BytesIO(base64.b64decode(m.group(1)))).convert("RGBA")
+              densities = {
+                  "mipmap-mdpi": (48, 108),
+                  "mipmap-hdpi": (72, 162),
+                  "mipmap-xhdpi": (96, 216),
+                  "mipmap-xxhdpi": (144, 324),
+                  "mipmap-xxxhdpi": (192, 432),
+              }
+              for folder, (sq_sz, fg_sz) in densities.items():
+                  out_dir = os.path.join(RES_DIR, folder)
+                  os.makedirs(out_dir, exist_ok=True)
+                  master.resize((sq_sz, sq_sz), Image.Resampling.LANCZOS).save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+                  rd_img = master.resize((sq_sz, sq_sz), Image.Resampling.LANCZOS)
+                  mask = Image.new("L", (sq_sz, sq_sz), 0)
+                  ImageDraw.Draw(mask).ellipse((0, 0, sq_sz - 1, sq_sz - 1), fill=255)
+                  rd_out = Image.new("RGBA", (sq_sz, sq_sz), (0, 0, 0, 0))
+                  rd_out.paste(rd_img, (0, 0), mask)
+                  rd_out.save(os.path.join(out_dir, "ic_launcher_round.png"), "PNG")
+                  inner = int(round(fg_sz * 0.70))
+                  fg_canvas = Image.new("RGBA", (fg_sz, fg_sz), (255, 255, 255, 0))
+                  off = (fg_sz - inner) // 2
+                  fg_canvas.paste(master.resize((inner, inner), Image.Resampling.LANCZOS), (off, off))
+                  fg_canvas.save(os.path.join(out_dir, "ic_launcher_foreground.png"), "PNG")
+
+              for old_f in [
+                  os.path.join(RES_DIR, "drawable", "ic_launcher_background.xml"),
+                  os.path.join(RES_DIR, "drawable-v24", "ic_launcher_foreground.xml"),
+              ]:
+                  if os.path.exists(old_f):
+                      os.remove(old_f)
+
+              values_dir = os.path.join(RES_DIR, "values")
+              os.makedirs(values_dir, exist_ok=True)
+              with open(os.path.join(values_dir, "ic_launcher_background.xml"), "w", encoding="utf-8") as f:
+                  f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n')
+
+              anydpi_dir = os.path.join(RES_DIR, "mipmap-anydpi-v26")
+              os.makedirs(anydpi_dir, exist_ok=True)
+              adaptive_xml = (
+                  '<?xml version="1.0" encoding="utf-8"?>\n'
+                  '<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                  '    <background android:drawable="@color/ic_launcher_background" />\n'
+                  '    <foreground android:drawable="@mipmap/ic_launcher_foreground" />\n'
+                  '</adaptive-icon>\n'
+              )
+              for xname in ("ic_launcher.xml", "ic_launcher_round.xml"):
+                  with open(os.path.join(anydpi_dir, xname), "w", encoding="utf-8") as f:
+                      f.write(adaptive_xml)
+              print("Generated all custom Android launcher icons directly from index.html.")
+          PYEOF
+          npx cap sync android
+
+      - name: Build Debug APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../NabzeBoursePro.apk
+
+      - name: Publish direct APK download (No ZIP!) in Releases
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "v8-build-${{ github.run_number }}" NabzeBoursePro.apk \
+            --title "نبض بورس پرو — نسخه آماده نصب (#${{ github.run_number }})" \
+            --notes "دانلود مستقیم فایل نصبی اندروید (NabzeBoursePro.apk) بدون نیاز به استخراج ZIP" \
+            --latest
+
+      - name: Upload APK backup artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NabzeBoursePro-v8-APK
+          path: NabzeBoursePro.apk
+          retention-days: 30
